@@ -10,6 +10,7 @@ import com.nimbusds.jose.jwk.JWKSelector;
 import com.nimbusds.jose.jwk.JWKSet;
 import com.nimbusds.jose.jwk.RSAKey;
 import com.nimbusds.jose.jwk.gen.RSAKeyGenerator;
+import com.nimbusds.jose.jwk.source.JWKSetBasedJWKSource;
 import com.nimbusds.jose.jwk.source.JWKSource;
 import com.nimbusds.jose.proc.SecurityContext;
 import com.nimbusds.jwt.JWTClaimsSet;
@@ -18,10 +19,14 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.security.oauth2.server.resource.autoconfigure.OAuth2ResourceServerAutoConfiguration;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
+import org.springframework.security.oauth2.jwt.JwtException;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -32,8 +37,10 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -41,9 +48,11 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * The decoder Boot builds takes its keys from the refreshing source - one fetch shared with the warm-up - and that
- * source refreshes the set in the background before it expires. A stub JWK endpoint serves one RSA key and counts its
+ * source refreshes the set in the background before it expires, keeps doing so after a failed refresh, and serves the
+ * last keys while Keycloak does not answer. A stub JWK endpoint serves one RSA key (or 503 while "down") and counts its
  * fetches.
  */
+@ExtendWith(OutputCaptureExtension.class)
 class KeycloakKeysConfigTest {
 
     private static final String ISSUER = "https://auth.example.test/realms/schnappy";
@@ -51,7 +60,8 @@ class KeycloakKeysConfigTest {
     private RSAKey key;
     private HttpServer server;
     private final AtomicInteger fetches = new AtomicInteger();
-    private final CountDownLatch secondFetch = new CountDownLatch(2);
+    private final AtomicBoolean down = new AtomicBoolean();
+    private final BlockingQueue<Boolean> served = new LinkedBlockingQueue<>();
 
     @BeforeEach
     void serveKeys() throws JOSEException, IOException {
@@ -60,10 +70,15 @@ class KeycloakKeysConfigTest {
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
         server.createContext("/certs", exchange -> {
             fetches.incrementAndGet();
-            secondFetch.countDown();
-            exchange.getResponseHeaders().add("Content-Type", "application/json");
-            exchange.sendResponseHeaders(200, body.length);
-            exchange.getResponseBody().write(body);
+            if (down.get()) {
+                exchange.sendResponseHeaders(503, -1);
+                served.add(false);
+            } else {
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                exchange.sendResponseHeaders(200, body.length);
+                exchange.getResponseBody().write(body);
+                served.add(true);
+            }
             exchange.close();
         });
         server.start();
@@ -125,17 +140,115 @@ class KeycloakKeysConfigTest {
     }
 
     @Test
-    void theSetIsRefreshedInTheBackgroundBeforeItExpires() throws KeySourceException, InterruptedException {
-        // 3 s to live, refreshed 1 s ahead (Nimbus wants ahead + refresh timeout below the time to live)
-        JWKSource<SecurityContext> source = KeycloakKeysConfig.refreshingKeySource(
-                certsUrl(), Duration.ofSeconds(3), Duration.ofSeconds(1), Duration.ofSeconds(1));
+    void theSetIsRefreshedInTheBackgroundBeforeItExpires() throws Exception {
+        try (var source = shortLivedSource()) {
+            assertThat(source.get(allKeys(), null)).hasSize(1);
+            assertThat(served.take()).isTrue();
 
-        assertThat(source.get(allKeys(), null)).hasSize(1);
-        assertThat(fetches).hasValue(1);
+            // no further get: only the scheduled refresh can make the second fetch, before the 3 s run out
+            assertThat(served.poll(5, TimeUnit.SECONDS)).isTrue();
+        }
+    }
 
-        // no further get: only the scheduled refresh can make the second fetch, before the 3 s run out
-        assertThat(secondFetch.await(5, TimeUnit.SECONDS)).isTrue();
-        assertThat(fetches.get()).isGreaterThanOrEqualTo(2);
+    @Test
+    void aFailedScheduledRefreshDoesNotEndTheSchedule() throws Exception {
+        try (var source = shortLivedSource()) {
+            assertThat(source.get(allKeys(), null)).hasSize(1);
+            assertThat(served.take()).isTrue();
+
+            // Keycloak down for the next scheduled refresh: it fails ...
+            down.set(true);
+            assertThat(served.poll(5, TimeUnit.SECONDS)).isFalse();
+            down.set(false);
+            // ... and a later one still comes, with no request in between (a second may have failed before the stub was
+            // up again)
+            Boolean next = served.poll(10, TimeUnit.SECONDS);
+            while (Boolean.FALSE.equals(next)) {
+                next = served.poll(10, TimeUnit.SECONDS);
+            }
+            assertThat(next).isTrue();
+        }
+    }
+
+    @Test
+    void whileKeycloakIsDownTheLastKeysAreServedPastTheirExpiry(CapturedOutput output) throws Exception {
+        try (var source = shortLivedSource()) {
+            assertThat(source.get(allKeys(), null)).hasSize(1);
+            assertThat(served.take()).isTrue();
+            long fetched = System.nanoTime();
+            down.set(true);
+            // past the 3 s the fetched set lives, refresh after refresh fails (each asks twice) and the keys are served
+            // all the same; without outage tolerance the first failure ends the schedule (no further request comes) and
+            // the keys with it
+            while (Duration.ofNanos(System.nanoTime() - fetched).compareTo(Duration.ofSeconds(3)) <= 0) {
+                assertThat(served.poll(10, TimeUnit.SECONDS)).isFalse();
+                assertThat(source.get(allKeys(), null)).hasSize(1);
+            }
+            assertThat(output).contains("the last keys are served").doesNotContain("no last keys are left");
+        }
+    }
+
+    @Test
+    void withNoLastKeysAFailedFetchSaysThatRequestsAreRefused(CapturedOutput output) throws Exception {
+        down.set(true);
+        try (var source = shortLivedSource()) {
+            JWKSelector all = allKeys();
+            assertThatThrownBy(() -> source.get(all, null)).isInstanceOf(KeySourceException.class);
+            assertThat(output).contains("no last keys are left");
+        }
+    }
+
+    @Test
+    void theAppsOwnDecoderKeepsTheLastKeysForFiftyMinutes(CapturedOutput output) {
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(OAuth2ResourceServerAutoConfiguration.class))
+                .withUserConfiguration(KeycloakKeysConfig.class)
+                .withPropertyValues(
+                        "spring.security.oauth2.resourceserver.jwt.jwk-set-uri=" + certsUrl(),
+                        "spring.security.oauth2.resourceserver.jwt.issuer-uri=" + ISSUER)
+                .run(context -> {
+                    JwtDecoder decoder = context.getBean(JwtDecoder.class);
+                    assertThat(decoder.decode(token(ISSUER)).getSubject()).isEqualTo("someone");
+                    down.set(true);
+                    // a key the set does not hold makes a fetch at once: it fails, and the log says how long the last
+                    // keys serve - the bean's own window (3000 s, less the seconds this test took)
+                    String forged = strangersToken();
+                    assertThatThrownBy(() -> decoder.decode(forged)).isInstanceOf(JwtException.class);
+
+                    assertThat(output).containsPattern("the last keys are served, for at least (29\\d\\d|3000) s more");
+                    assertThat(decoder.decode(token(ISSUER)).getSubject()).isEqualTo("someone");
+                });
+    }
+
+    @Test
+    void tokensWithMadeUpKeyIdsDoNotEachMakeAFetch() {
+        new ApplicationContextRunner()
+                .withConfiguration(AutoConfigurations.of(OAuth2ResourceServerAutoConfiguration.class))
+                .withUserConfiguration(KeycloakKeysConfig.class)
+                .withPropertyValues(
+                        "spring.security.oauth2.resourceserver.jwt.jwk-set-uri=" + certsUrl(),
+                        "spring.security.oauth2.resourceserver.jwt.issuer-uri=" + ISSUER)
+                .run(context -> {
+                    JwtDecoder decoder = context.getBean(JwtDecoder.class);
+                    String forged = strangersToken();
+
+                    for (int i = 0; i < 100; i++) {
+                        assertThatThrownBy(() -> decoder.decode(forged)).isInstanceOf(JwtException.class);
+                    }
+                    // two a 5 s interval, the first included: 10 leaves a slow machine 25 s for the loop
+                    assertThat(fetches.get()).isLessThanOrEqualTo(10);
+                    assertThat(decoder.decode(token(ISSUER)).getSubject()).isEqualTo("someone");
+                });
+    }
+
+    /**
+     * 3 s to live, refreshed 1 s ahead (Nimbus wants ahead + refresh timeout below it), 60 s of outage tolerance, two
+     * fetches at most a 100 ms.
+     */
+    private JWKSetBasedJWKSource<SecurityContext> shortLivedSource() {
+        return (JWKSetBasedJWKSource<SecurityContext>) KeycloakKeysConfig.refreshingKeySource(certsUrl(),
+                Duration.ofSeconds(3), Duration.ofSeconds(1), Duration.ofSeconds(1), Duration.ofSeconds(60),
+                Duration.ofMillis(100));
     }
 
     private URL certsUrl() {
@@ -151,13 +264,22 @@ class KeycloakKeysConfigTest {
     }
 
     private String token(String issuer) throws JOSEException {
+        return token(issuer, key);
+    }
+
+    /** A token of this issuer signed with a key Keycloak never served. */
+    private static String strangersToken() throws JOSEException {
+        return token(ISSUER, new RSAKeyGenerator(2048).keyID("made-up").generate());
+    }
+
+    private static String token(String issuer, RSAKey signer) throws JOSEException {
         var claims = new JWTClaimsSet.Builder()
                 .subject("someone")
                 .issuer(issuer)
                 .expirationTime(Date.from(Instant.now().plusSeconds(300)))
                 .build();
-        var jwt = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256).keyID("k1").build(), claims);
-        jwt.sign(new RSASSASigner(key));
+        var jwt = new SignedJWT(new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(signer.getKeyID()).build(), claims);
+        jwt.sign(new RSASSASigner(signer));
         return jwt.serialize();
     }
 }
