@@ -5,6 +5,9 @@
 when:
   - branch: main
     event: push
+  # a manual run on a branch: the tests and the image built and pushed under its short sha, no sonar analysis and
+  # nothing deployed - the way a change to the build is proven before its merge
+  - event: manual
 
 clone:
   - name: git
@@ -58,6 +61,9 @@ steps:
 
   - name: sonar
     image: eclipse-temurin:25.0.5.1_2-jdk
+    when:
+      - event: push
+        branch: main
     volumes:
       - ci-cache:/cache   # persistent dependency cache: PVC in infra clusters/production/woodpecker/manifests
     commands:
@@ -94,28 +100,33 @@ steps:
             target:
               env: NEXUS_URL
 
-  # ============== BUILD IMAGE (Kaniko) ==============
+  # ============== BUILD IMAGE (rootless BuildKit) ==============
+  # ci-tools' buildkit image, under the node's ci-buildkit AppArmor and seccomp profiles (the only namespace and pods
+  # allowed them); its layer cache in the registry (every stage: mode=max - the builder stage's Gradle work included), a
+  # failed cache write never failing the build. After the tests alone, so a manual run (no sonar) builds too; the deploy
+  # still waits for sonar.
   - name: push-image
-    image: gcr.io/kaniko-project/executor:debug
+    image: git.pmon.dev/schnappy/buildkit:latest
+    pull: true
     commands:
-      - mkdir -p /kaniko/.docker
+      - mkdir -p "$HOME/.docker"
       - |
-        echo "{\"auths\":{\"git.pmon.dev\":{\"username\":\"$REGISTRY_USER\",\"password\":\"$REGISTRY_TOKEN\"}}}" > /kaniko/.docker/config.json
-      - GIT_HASH=$(echo "$CI_COMMIT_SHA" | cut -c1-7)
-      - |
-        /kaniko/executor \
-          --context=. \
-          --dockerfile=Dockerfile \
-          --destination=git.pmon.dev/schnappy/chat:$GIT_HASH \
-          --skip-tls-verify-registry=git.pmon.dev \
-          --registry-mirror=nexus.pmon.dev:8082 \
-          --insecure-registry=nexus.pmon.dev:8082 \
-          --cache=true \
-          --cache-repo=git.pmon.dev/schnappy/chat/cache
-    depends_on: [test, sonar]
+        echo "{\"auths\":{\"git.pmon.dev\":{\"username\":\"$REGISTRY_USER\",\"password\":\"$REGISTRY_TOKEN\"}}}" > "$HOME/.docker/config.json"
+      - >-
+        buildctl-daemonless.sh build --frontend dockerfile.v0 --local context=. --local dockerfile=.
+        --output type=image,name=git.pmon.dev/schnappy/chat:$(echo "$CI_COMMIT_SHA" | cut -c1-7),push=true
+        --export-cache type=registry,ref=git.pmon.dev/schnappy/chat/cache:buildkit,mode=max,ignore-error=true
+        --import-cache type=registry,ref=git.pmon.dev/schnappy/chat/cache:buildkit
+        --progress plain
+    depends_on: [test]
     backend_options:
       kubernetes:
-        securityContext: { runAsNonRoot: false, runAsUser: 0, runAsGroup: 0 }  # Kaniko builds as root - root only inside its user namespace
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          runAsGroup: 1000
+          apparmorProfile: { type: Localhost, localhostProfile: ci-buildkit }
+          seccompProfile: { type: Localhost, localhostProfile: ci-buildkit.json }
         secrets:
           - name: woodpecker-ci-secrets
             key: registry_user
@@ -129,6 +140,9 @@ steps:
   # ============== UPDATE INFRA REPO (Argo CD syncs) ==============
   - name: update-infra
     image: git.pmon.dev/schnappy/ci-tools:latest  # ci-deploy in it; its user ci (uid 1000)
+    when:
+      - event: push
+        branch: main
     commands:
       - ci-deploy chat test
     backend_options:
@@ -139,7 +153,7 @@ steps:
             key: infra_repo_token
             target:
               env: INFRA_TOKEN
-    depends_on: [push-image]
+    depends_on: [push-image, sonar]
 
 services:
   - name: postgres
