@@ -23,7 +23,6 @@ repositories {
     if (nexusUrl) {
         maven {
             url "${nexusUrl}/repository/maven-public/"
-            allowInsecureProtocol = true
         }
     }
     mavenLocal()
