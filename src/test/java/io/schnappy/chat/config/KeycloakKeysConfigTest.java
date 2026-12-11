@@ -1,5 +1,8 @@
 package io.schnappy.chat.config;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.AppenderBase;
 import com.nimbusds.jose.JOSEException;
 import com.nimbusds.jose.JWSAlgorithm;
 import com.nimbusds.jose.JWSHeader;
@@ -19,12 +22,10 @@ import com.sun.net.httpserver.HttpServer;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.extension.ExtendWith;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.autoconfigure.AutoConfigurations;
 import org.springframework.boot.security.oauth2.server.resource.autoconfigure.OAuth2ResourceServerAutoConfiguration;
 import org.springframework.boot.test.context.runner.ApplicationContextRunner;
-import org.springframework.boot.test.system.CapturedOutput;
-import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.security.oauth2.jwt.JwtException;
 
@@ -37,7 +38,9 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.Date;
+import java.util.List;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -52,7 +55,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  * last keys while Keycloak does not answer. A stub JWK endpoint serves one RSA key (or 503 while "down") and counts its
  * fetches.
  */
-@ExtendWith(OutputCaptureExtension.class)
 class KeycloakKeysConfigTest {
 
     private static final String ISSUER = "https://auth.example.test/realms/schnappy";
@@ -63,8 +65,22 @@ class KeycloakKeysConfigTest {
     private final AtomicBoolean down = new AtomicBoolean();
     private final BlockingQueue<Boolean> served = new LinkedBlockingQueue<>();
 
+    /**
+     * What the key source logged, read from its logger: the console shows nothing once a test with the "test" profile has
+     * set Logback up in this JVM (logback-spring.xml has appenders for other profiles alone).
+     */
+    private final List<String> logged = new CopyOnWriteArrayList<>();
+    private final AppenderBase<ILoggingEvent> listener = new AppenderBase<>() {
+        @Override
+        protected void append(ILoggingEvent event) {
+            logged.add(event.getFormattedMessage());
+        }
+    };
+
     @BeforeEach
-    void serveKeys() throws JOSEException, IOException {
+    void listenAndServeKeys() throws JOSEException, IOException {
+        listener.start();
+        ((Logger) LoggerFactory.getLogger(KeycloakKeysConfig.class)).addAppender(listener);
         key = new RSAKeyGenerator(2048).keyID("k1").generate();
         byte[] body = new JWKSet(key.toPublicJWK()).toString().getBytes(StandardCharsets.UTF_8);
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -87,6 +103,7 @@ class KeycloakKeysConfigTest {
     @AfterEach
     void stop() {
         server.stop(0);
+        ((Logger) LoggerFactory.getLogger(KeycloakKeysConfig.class)).detachAppender(listener);
     }
 
     @Test
@@ -171,7 +188,7 @@ class KeycloakKeysConfigTest {
     }
 
     @Test
-    void whileKeycloakIsDownTheLastKeysAreServedPastTheirExpiry(CapturedOutput output) throws Exception {
+    void whileKeycloakIsDownTheLastKeysAreServedPastTheirExpiry() throws Exception {
         try (var source = shortLivedSource()) {
             assertThat(source.get(allKeys(), null)).hasSize(1);
             assertThat(served.take()).isTrue();
@@ -184,22 +201,23 @@ class KeycloakKeysConfigTest {
                 assertThat(served.poll(10, TimeUnit.SECONDS)).isFalse();
                 assertThat(source.get(allKeys(), null)).hasSize(1);
             }
-            assertThat(output).contains("the last keys are served").doesNotContain("no last keys are left");
+            assertThat(logged).anyMatch(m -> m.contains("the last keys are served"))
+                    .noneMatch(m -> m.contains("no last keys are left"));
         }
     }
 
     @Test
-    void withNoLastKeysAFailedFetchSaysThatRequestsAreRefused(CapturedOutput output) throws Exception {
+    void withNoLastKeysAFailedFetchSaysThatRequestsAreRefused() throws Exception {
         down.set(true);
         try (var source = shortLivedSource()) {
             JWKSelector all = allKeys();
             assertThatThrownBy(() -> source.get(all, null)).isInstanceOf(KeySourceException.class);
-            assertThat(output).contains("no last keys are left");
+            assertThat(logged).anyMatch(m -> m.contains("no last keys are left"));
         }
     }
 
     @Test
-    void theAppsOwnDecoderKeepsTheLastKeysForFiftyMinutes(CapturedOutput output) {
+    void theAppsOwnDecoderKeepsTheLastKeysForFiftyMinutes() {
         new ApplicationContextRunner()
                 .withConfiguration(AutoConfigurations.of(OAuth2ResourceServerAutoConfiguration.class))
                 .withUserConfiguration(KeycloakKeysConfig.class)
@@ -215,7 +233,7 @@ class KeycloakKeysConfigTest {
                     String forged = strangersToken();
                     assertThatThrownBy(() -> decoder.decode(forged)).isInstanceOf(JwtException.class);
 
-                    assertThat(output).containsPattern("the last keys are served, for at least (29\\d\\d|3000) s more");
+                    assertThat(logged).anyMatch(m -> m.matches(".*the last keys are served, for at least (29\\d\\d|3000) s more"));
                     assertThat(decoder.decode(token(ISSUER)).getSubject()).isEqualTo("someone");
                 });
     }
