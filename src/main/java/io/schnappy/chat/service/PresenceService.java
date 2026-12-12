@@ -19,8 +19,9 @@ public class PresenceService {
     private final StringRedisTemplate redisTemplate;
 
     public void setOnline(UUID userUuid) {
+        // scores are epoch milliseconds as doubles: exact while below 2^53 ms (the year 287396)
         redisTemplate.opsForZSet().add(PRESENCE_KEY, userUuid.toString(),
-            System.currentTimeMillis());
+            (double) System.currentTimeMillis());
     }
 
     public void setOffline(UUID userUuid) {
@@ -28,7 +29,7 @@ public class PresenceService {
     }
 
     public Set<UUID> getOnlineUsers() {
-        long cutoff = System.currentTimeMillis() - HEARTBEAT_TTL.toMillis();
+        double cutoff = (double) (System.currentTimeMillis() - HEARTBEAT_TTL.toMillis());
         redisTemplate.opsForZSet().removeRangeByScore(PRESENCE_KEY, 0, cutoff);
         var members = redisTemplate.opsForZSet().rangeByScore(PRESENCE_KEY, cutoff, Double.MAX_VALUE);
         if (members == null) return Set.of();
