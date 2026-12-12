@@ -29,9 +29,9 @@ public class PresenceService {
     }
 
     public Set<UUID> getOnlineUsers() {
-        double cutoff = (double) (System.currentTimeMillis() - HEARTBEAT_TTL.toMillis());
-        redisTemplate.opsForZSet().removeRangeByScore(PRESENCE_KEY, 0, cutoff);
-        var members = redisTemplate.opsForZSet().rangeByScore(PRESENCE_KEY, cutoff, Double.MAX_VALUE);
+        long cutoff = System.currentTimeMillis() - HEARTBEAT_TTL.toMillis();
+        redisTemplate.opsForZSet().removeRangeByScore(PRESENCE_KEY, 0, (double) cutoff);
+        var members = redisTemplate.opsForZSet().rangeByScore(PRESENCE_KEY, (double) cutoff, Double.MAX_VALUE);
         if (members == null) return Set.of();
         return members.stream().map(UUID::fromString).collect(Collectors.toSet());
     }
